@@ -669,11 +669,13 @@ LABELLED_FIELD_WIDTH <- "205px"
 # places that must not drift apart.
 SURFACE_GROUND <- "#edeff1"
 
-# Specim objectives: OL50 and OLE18.5 on the VNIR camera, OLES30 and OLESmacro
-# on the SWIR. The leading blank keeps the field empty until something fills it.
+# Specim objectives: OL50 and OLE18.5 on the VNIR camera, OLES30 and OLESMacro
+# on the SWIR. Spelled exactly as in Lumo's calibration-pack file names, which is
+# where the lens is matched from (case-sensitively) and the one spelling the
+# whole ecosystem uses.
 LENS_BY_SENSOR <- list(
   VNIR = c("OL50", "OLE18.5"),
-  SWIR = c("OLES30", "OLESmacro")
+  SWIR = c("OLES30", "OLESMacro")
 )
 
 # Every objective the app knows, for matching against a calibration pack name.
@@ -843,6 +845,228 @@ nz <- function(v) {
   v
 }
 
+# Camera + lens calibrations for the Setup tab, one row per objective, every
+# length in mm: FOV = a + b × (holder − table). Shipped with the package so the
+# native app can take a copy. lens_serial is text — 042102 keeps its leading
+# zero. Read relative to the app folder, which runApp() makes the working
+# directory: extdata sits beside app both in the installed package and in the
+# source tree's inst/, so one path serves both. A missing file leaves the tab
+# with nothing to offer rather than stopping the app.
+LENSES <- local({
+  path <- file.path("..", "extdata", "lenses.csv")
+  if (!file.exists(path)) {
+    return(NULL)
+  }
+  utils::read.csv(path, colClasses = c(lens_serial = "character"))
+})
+
+# "VNIR · OLE18.5", with the status appended when it is anything but validated,
+# so a provisional calibration is visible at the moment it is picked.
+setup_lens_choices <- function(lenses) {
+  if (is.null(lenses) || nrow(lenses) == 0) {
+    return(character(0))
+  }
+  status <- ifelse(
+    lenses$status == "validated",
+    "",
+    paste0(" (", lenses$status, ")")
+  )
+  stats::setNames(
+    as.character(seq_len(nrow(lenses))),
+    paste0(lenses$camera, " \u00b7 ", lenses$lens, status)
+  )
+}
+
+# The Setup tab's whole calculation: where to put the camera and what to type
+# into Lumo. `lens` is one LENSES row; `aim` is "fov", "pixel" or "holder", with
+# `value` in mm, µm or mm. `fps` NULL means automatic. NULL until the inputs it
+# needs are there. Kept free of Shiny so it can be checked on its own.
+setup_plan <- function(
+  lens,
+  table_mm,
+  aim,
+  value,
+  exposure_ms,
+  fps = NULL,
+  start_mm = NULL,
+  stop_mm = NULL
+) {
+  if (
+    is.null(lens) ||
+      is.null(table_mm) ||
+      is.null(value) ||
+      is.null(exposure_ms) ||
+      # A holder of 0 mm is a real position (the VNIR's lowest); an FOV or a
+      # pixel size of 0 is not.
+      (aim != "holder" && value <= 0) ||
+      exposure_ms <= 0 ||
+      (!is.null(fps) && fps <= 0)
+  ) {
+    return(NULL)
+  }
+
+  warn <- \(level, text) list(level = level, text = text)
+  warnings <- list()
+  if (lens$status != "validated") {
+    warnings <- c(
+      warnings,
+      list(warn(
+        "warning",
+        paste0(
+          "This calibration is ",
+          lens$status,
+          " (",
+          lens$calibrated,
+          ")."
+        )
+      ))
+    )
+  }
+  if (table_mm < lens$table_min_mm || table_mm > lens$table_max_mm) {
+    warnings <- c(
+      warnings,
+      list(warn(
+        "danger",
+        sprintf(
+          "Table outside its range, %g to %g mm.",
+          lens$table_min_mm,
+          lens$table_max_mm
+        )
+      ))
+    )
+  }
+
+  # The holder is set on a ruler read to the mm, so it is rounded first and the
+  # FOV worked back from it: the FOV typed into Lumo is the one the camera will
+  # really see, not the one asked for.
+  holder_mm <- if (aim == "holder") {
+    round(value)
+  } else {
+    target <- if (aim == "pixel") value * lens$samples / 1000 else value
+    round(table_mm + (target - lens$a_mm) / lens$b_mm_per_mm)
+  }
+  fov_mm <- lens$a_mm + lens$b_mm_per_mm * (holder_mm - table_mm)
+
+  if (holder_mm < lens$holder_min_mm || holder_mm > lens$holder_max_mm) {
+    warnings <- c(
+      warnings,
+      list(warn(
+        "danger",
+        sprintf(
+          "Holder outside its range, %g to %g mm.",
+          lens$holder_min_mm,
+          lens$holder_max_mm
+        )
+      ))
+    )
+  }
+  if (fov_mm <= 0) {
+    return(list(
+      holder_mm = holder_mm,
+      fov_mm = fov_mm,
+      warnings = c(
+        warnings,
+        list(warn("danger", "No usable field of view here."))
+      )
+    ))
+  }
+  if (fov_mm < lens$fov_min_mm || fov_mm > lens$fov_max_mm) {
+    warnings <- c(
+      warnings,
+      list(warn(
+        "warning",
+        sprintf(
+          "FOV outside the calibrated %g to %g mm; the rule is extrapolated.",
+          lens$fov_min_mm,
+          lens$fov_max_mm
+        )
+      ))
+    )
+  }
+
+  pixel_mm <- fov_mm / lens$samples
+
+  # Highest rate: what the exposure leaves room for, capped where the camera is
+  # known to start dropping frames. Lowest: below it the tray cannot crawl
+  # slowly enough to keep the pixels square.
+  fps_hi <- 1000 / (exposure_ms + lens$readout_ms)
+  if (!is.na(lens$fps_max)) {
+    fps_hi <- min(fps_hi, lens$fps_max)
+  }
+  fps_lo <- lens$tray_speed_min_mm_s / pixel_mm
+
+  fps_auto <- is.null(fps)
+  if (fps_auto) {
+    fps <- if (fps_hi >= 5) floor(fps_hi / 5) * 5 else floor(fps_hi * 10) / 10
+  }
+
+  if (!is.na(lens$exposure_min_ms) && exposure_ms < lens$exposure_min_ms) {
+    warnings <- c(
+      warnings,
+      list(warn(
+        "danger",
+        sprintf(
+          "Exposure below the camera minimum of %g ms.",
+          lens$exposure_min_ms
+        )
+      ))
+    )
+  }
+  if (fps_lo > fps_hi) {
+    warnings <- c(
+      warnings,
+      list(warn(
+        "danger",
+        "No frame rate gives square pixels: shorten the exposure or widen the FOV."
+      ))
+    )
+  } else if (!fps_auto && fps > fps_hi) {
+    warnings <- c(
+      warnings,
+      list(warn(
+        "danger",
+        sprintf(
+          "Frame rate above the highest allowed, %.1f Hz.",
+          fps_hi
+        )
+      ))
+    )
+  } else if (!fps_auto && fps < fps_lo) {
+    warnings <- c(
+      warnings,
+      list(warn(
+        "warning",
+        sprintf(
+          "Frame rate below %.1f Hz: the tray holds its slowest speed and the pixels stretch along the scan.",
+          fps_lo
+        )
+      ))
+    )
+  }
+
+  speed_mm_s <- pixel_mm * fps
+  length_mm <- if (is.null(start_mm) || is.null(stop_mm)) {
+    NA_real_
+  } else {
+    abs(stop_mm - start_mm)
+  }
+
+  list(
+    holder_mm = holder_mm,
+    fov_mm = fov_mm,
+    pixel_um = pixel_mm * 1000,
+    fps_hz = fps,
+    fps_auto = fps_auto,
+    fps_lo = fps_lo,
+    fps_hi = fps_hi,
+    et_max_rate_ms = 1000 / fps - lens$readout_ms,
+    et_max_square_ms = 1000 / fps_lo - lens$readout_ms,
+    speed_mm_s = speed_mm_s,
+    time_s = length_mm / speed_mm_s,
+    warnings = warnings
+  )
+}
+
 # ==========================================================================
 # UI — one scan panel, plus Review
 # ==========================================================================
@@ -981,6 +1205,103 @@ ui <- bslib::page_navbar(
        }"
       )
     ),
+
+  # ---- Setup: before scanning, where the camera goes and what Lumo gets ----
+  # Stands alone and writes nothing: Scan fills itself from the .hdr after the
+  # capture, and two sources for one field are how stale inputs creep in.
+  bslib::nav_panel(
+    title = "Setup",
+    bslib::layout_columns(
+      col_widths = c(6, 6),
+      fill = FALSE,
+      bslib::card(
+        class = "bslib-card-box-shadow-none",
+        fill = FALSE,
+        bslib::card_header(shiny::strong("Your rig")),
+        bslib::card_body(
+          shiny::radioButtons(
+            "setup_lens",
+            tip(
+              "Lens",
+              "Calibrated objectives only, from the package's lens file."
+            ),
+            choices = setup_lens_choices(LENSES),
+            selected = character(0)
+          ),
+          shiny::div(
+            class = "d-flex flex-wrap gap-3",
+            shiny::numericInput(
+              "setup_table_mm",
+              tip(
+                "Table (mm)",
+                "The table ruler reading, with the table moved to the sample's height."
+              ),
+              value = NA,
+              width = LABELLED_FIELD_WIDTH
+            ),
+            shiny::numericInput(
+              "setup_exposure_ms",
+              tip(
+                "Exposure (ms)",
+                "The integration time you will set in Lumo."
+              ),
+              value = NA,
+              min = 0,
+              width = LABELLED_FIELD_WIDTH
+            ),
+            shiny::numericInput(
+              "setup_fps_hz",
+              tip(
+                "Frame rate (Hz)",
+                "Blank for the highest allowed, rounded down to a multiple of 5."
+              ),
+              value = NA,
+              min = 0,
+              width = LABELLED_FIELD_WIDTH
+            )
+          ),
+          shiny::radioButtons(
+            "setup_aim",
+            tip("Aim by", "Give one of the three; the other two follow."),
+            choices = c(
+              "FOV" = "fov",
+              "Pixel size" = "pixel",
+              "Holder" = "holder"
+            ),
+            inline = TRUE
+          ),
+          shiny::div(
+            class = "d-flex flex-wrap gap-3",
+            shiny::numericInput(
+              "setup_aim_value",
+              "FOV (mm)",
+              value = NA,
+              min = 0,
+              width = LABELLED_FIELD_WIDTH
+            ),
+            shiny::numericInput(
+              "setup_start_mm",
+              tip("Start (mm)", "Motor position at scan start."),
+              value = NA,
+              width = LABELLED_FIELD_WIDTH
+            ),
+            shiny::numericInput(
+              "setup_stop_mm",
+              tip("Stop (mm)", "Motor position at scan stop."),
+              value = NA,
+              width = LABELLED_FIELD_WIDTH
+            )
+          )
+        )
+      ),
+      bslib::card(
+        class = "bslib-card-box-shadow-none",
+        fill = FALSE,
+        bslib::card_header(shiny::strong("Set on the rig and in Lumo")),
+        bslib::card_body(shiny::uiOutput("setup_result"))
+      )
+    )
+  ),
 
   bslib::nav_panel(
     title = "Scan",
@@ -1804,6 +2125,118 @@ server <- function(input, output, session) {
       showcase_layout = "top right",
       theme = tier$theme,
       max_height = "150px"
+    )
+  })
+
+  # ---- Setup -------------------------------------------------------------
+  # One number field whose meaning follows the aim. Its value is cleared on a
+  # switch: 200 as an FOV in mm is nonsense as a pixel size in µm.
+  shiny::observeEvent(
+    input$setup_aim,
+    {
+      shiny::updateNumericInput(
+        session,
+        "setup_aim_value",
+        label = c(
+          fov = "FOV (mm)",
+          pixel = "Pixel size (\u00b5m)",
+          holder = "Holder (mm)"
+        )[[input$setup_aim]],
+        value = NA
+      )
+    },
+    ignoreInit = TRUE
+  )
+
+  setup <- shiny::reactive({
+    i <- nz(input$setup_lens)
+    if (is.null(i) || is.null(LENSES)) {
+      return(NULL)
+    }
+    setup_plan(
+      lens = LENSES[as.integer(i), ],
+      table_mm = nz(input$setup_table_mm),
+      aim = input$setup_aim,
+      value = nz(input$setup_aim_value),
+      exposure_ms = nz(input$setup_exposure_ms),
+      fps = nz(input$setup_fps_hz),
+      start_mm = nz(input$setup_start_mm),
+      stop_mm = nz(input$setup_stop_mm)
+    )
+  })
+
+  output$setup_result <- shiny::renderUI({
+    if (is.null(LENSES)) {
+      return(shiny::div(
+        class = "alert alert-danger mb-0",
+        "No lens file found: reinstall hsical."
+      ))
+    }
+    p <- setup()
+    if (is.null(p)) {
+      return(shiny::p(
+        class = "text-muted mb-0",
+        "Pick a lens, then fill in the table, exposure and what you aim for."
+      ))
+    }
+
+    readout <- \(label, value) {
+      shiny::div(
+        shiny::div(class = "small text-muted", label),
+        shiny::div(class = "fs-3 fw-semibold", value)
+      )
+    }
+    line <- \(label, value) {
+      shiny::div(
+        class = "d-flex justify-content-between border-top py-1",
+        shiny::span(label),
+        shiny::strong(value)
+      )
+    }
+    alerts <- purrr::map(
+      p$warnings,
+      \(w) {
+        shiny::div(
+          class = paste0("alert alert-", w$level, " mt-2 mb-0 py-2"),
+          w$text
+        )
+      }
+    )
+
+    # Holder and FOV only: no FOV, nothing else to work out.
+    if (is.null(p$fps_hz)) {
+      return(shiny::tagList(
+        shiny::div(
+          class = "d-flex flex-wrap gap-4 mb-2",
+          readout("Holder", paste(p$holder_mm, "mm"))
+        ),
+        alerts
+      ))
+    }
+
+    shiny::tagList(
+      shiny::div(
+        class = "d-flex flex-wrap gap-4 mb-2",
+        readout("Holder", paste(p$holder_mm, "mm")),
+        readout("FOV for Lumo", sprintf("%.1f mm", p$fov_mm)),
+        readout(
+          if (p$fps_auto) "Frame rate (auto)" else "Frame rate",
+          paste(format(p$fps_hz), "Hz")
+        )
+      ),
+      line("Pixel size", fmt_num(p$pixel_um, 1, "\u00b5m")),
+      line(
+        "Frame-rate window",
+        sprintf("%.1f to %.1f Hz", p$fps_lo, p$fps_hi)
+      ),
+      line("Max exposure at this rate", fmt_num(p$et_max_rate_ms, 2, "ms")),
+      line(
+        "Max exposure for square pixels",
+        fmt_num(p$et_max_square_ms, 0, "ms")
+      ),
+      line("Tray speed", fmt_num(p$speed_mm_s, 2, "mm/s")),
+      line("Scan time", fmt_time(p$time_s)),
+      alerts
     )
   })
 

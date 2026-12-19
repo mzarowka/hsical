@@ -1,3 +1,3 @@
-camera,lens,samples,a_mm,b_mm_per_mm,holder_min_mm,holder_max_mm,table_min_mm,table_max_mm,fov_min_mm,fov_max_mm,readout_ms,exposure_min_ms,fps_max,tray_speed_min_mm_s,status,calibrated,note
-VNIR,OLE18,2184,196.10,0.8038,0,280,76,116,118.8,359.4,0.11,4.68,30,0.51,validated,2026-12-19,Edge-to-edge FOV from a cubic per scan; 11 scans; validated at H 200 (0.14 %); tray speed checked at 10 and 30 Hz
-SWIR,OLES30,384,54.35,0.3072,60,281,76,116,70,117,2.25,,,0.51,provisional,2026-12-11,First session: FOV read under the first and last pixel; straight line; 6 scans; close focus needs H - S >= 8.5 mm
+camera,lens,lens_serial,samples,a_mm,b_mm_per_mm,holder_min_mm,holder_max_mm,table_min_mm,table_max_mm,fov_min_mm,fov_max_mm,readout_ms,exposure_min_ms,fps_max,tray_speed_min_mm_s,status,calibrated,note
+VNIR,OLE18.5,042102,2184,196.10,0.8038,0,280,76,116,118.8,359.4,0.11,4.68,30,0.51,validated,2026-12-19,Edge-to-edge FOV from a cubic per scan; 11 scans; validated at H 200 (0.14 %); tray speed checked at 10 and 30 Hz
+SWIR,OLES30,122428,384,54.35,0.3072,60,281,76,116,70,117,2.25,,,0.51,provisional,2026-12-11,First session: FOV read under the first and last pixel; straight line; 6 scans; close focus needs H - S >= 8.5 mm

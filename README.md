@@ -1,9 +1,10 @@
 # HSIcal
 
-A Shiny companion for hyperspectral core-scanning sessions on a Specim rig. It treats
-every scan the same way — whether taken to test the geometry, confirm it, or keep it —
-turns one capture into one metadata sidecar, screens raw captures for clipping, and keeps
-track of which captures in a campaign are still unlogged.
+A Shiny companion for hyperspectral core-scanning sessions on a Specim rig. Before a scan
+it works out where the camera goes and what to type into Lumo. After it, it treats every
+scan the same way — whether taken to test the geometry, confirm it, or keep it — turns
+one capture into one metadata sidecar, screens raw captures for clipping, and keeps track
+of which captures in a campaign are still unlogged.
 
 HSIcal **owns no schema of its own**. The sidecar's structure, serialization, and
 validation belong to [HSItools](https://github.com/mzarowka/HSItools); HSIcal is an
@@ -35,6 +36,33 @@ On a rig PC, a one-double-click desktop launcher is available under
 `system.file("launch", package = "hsical")` — see its README for setup.
 
 ## What it does
+
+### Setup panel
+
+Used before scanning. Pick a calibrated lens and give:
+- the table height;
+- the exposure;
+- one of the FOV, the pixel size or the camera-holder position;
+- optionally a frame rate, and the scan's start and stop.
+
+It answers:
+
+- **where to set the holder**, to the whole mm the ruler can be read to;
+- **the FOV to type into Lumo**: the one that rounded holder really gives, not the one
+  asked for;
+- **the frame rate**: the highest the exposure allows, rounded down to a multiple of 5 Hz.
+  It is capped where the camera starts dropping frames (VNIR 30 Hz). A typed rate is checked
+  against the allowed window instead;
+- the pixel size, the frame-rate window, the longest exposure at that rate, and the longest
+  exposure that still gives square pixels at the tray's slowest speed;
+- the tray speed and the scan time.
+
+Warnings mark a holder or table outside its range, an exposure below the camera minimum, a
+frame rate outside the window, an FOV outside the calibrated range, and a provisional
+calibration.
+
+The panel stands alone. It writes nothing: no sidecar, and nothing carried into the Scan panel,
+which fills itself from the capture's own files after the scan.
 
 ### Scan panel
 
@@ -124,6 +152,32 @@ flagged, since it legitimately changes from core to core.
   capture's `whiteref/` folder. Older captures name sessions in many other ways; the
   Inventory recognises `WR` anywhere in a name as a separate token.
 - Lumo folder names and header times are in **UTC**.
+- The table is moved to the sample's height, so the table ruler reading is the height of
+  the sample surface.
+- Lens names are spelled exactly as in Lumo's calibration-pack file names: `OL50`,
+  `OLE18.5`, `OLES30`, `OLESMacro`.
+
+## Lens calibrations
+
+The Setup panel reads `inst/extdata/lenses.csv`, one row per camera + lens. Every length in
+it is in mm, and the field of view follows
+
+    FOV = a + b × (holder − table)
+
+The FOV is the ruler width between the outer edges of the first and last pixel: a cubic is
+fitted through ruler marks clicked across the image, and read edge to edge.
+
+| Column | Meaning |
+|---|---|
+| `camera`, `lens`, `lens_serial` | Sensor type, objective, and the serial from the calibration pack (read as text, to keep leading zeros) |
+| `samples` | Pixels across the track |
+| `a_mm`, `b_mm_per_mm` | The FOV rule |
+| `holder_*_mm`, `table_*_mm`, `fov_*_mm` | Usable holder and table ranges; the calibrated FOV range |
+| `readout_ms`, `exposure_min_ms`, `fps_max` | Camera timing; an empty value means not measured |
+| `tray_speed_min_mm_s` | The tray's slowest speed |
+| `status`, `calibrated`, `note` | Validated or provisional, the date, and how it was measured |
+
+Adding a lens means adding a row. Lenses without a row are not offered.
 
 ## Output
 
@@ -155,7 +209,7 @@ wavelengths: [999.70, 1005.33, ...]
 fwhm: [5.63, 5.63, ...]
 ```
 
-`calibration_pack` stores the file name only; the lens is read from it. The full
+`calibration_pack` stores the file name only; the lens is read from it, matched by name. The full
 field-by-field definition — types, ranges, and each field's GUI source — is the HSItools
 interface contract, not restated here.
 
