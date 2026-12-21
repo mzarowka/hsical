@@ -1953,12 +1953,22 @@ server <- function(input, output, session) {
     if (keep_mismatch) {
       shiny::updateTextInput(session, "lens_other", value = desired)
       shiny::showNotification(
-        paste0(
-          desired,
-          " is not a ",
-          sensor,
-          " objective. Kept under Other — check the capture."
-        ),
+        # With no sensor there is nothing to contradict, only nothing to check
+        # the objective against.
+        if (is.null(nz(sensor))) {
+          paste0(
+            "No sensor to check ",
+            desired,
+            " against. Kept under Other — select the sensor."
+          )
+        } else {
+          paste0(
+            desired,
+            " is not a ",
+            sensor,
+            " objective. Kept under Other — check the capture."
+          )
+        },
         type = "warning",
         duration = NULL
       )
@@ -2915,17 +2925,18 @@ server <- function(input, output, session) {
       terra::spatSample(size = 4e5, method = "regular", as.raster = TRUE)
   })
 
-  # The map is held in its own value rather than read from sat_result() inside
-  # the plot: an eventReactive sits in a pending state until its button is
-  # pressed, so reading one there would keep the preview blank until the first
-  # screen. Loading another capture drops the map, which belongs to the capture
-  # it was measured on.
-  sat_map <- shiny::reactiveVal(NULL)
+  # The screen on show, map and verdict both, is held in its own value rather
+  # than read from sat_result(): an eventReactive sits in a pending state until
+  # its button is pressed, so reading one inside the plot would keep the preview
+  # blank until the first screen, and it holds its last value until pressed
+  # again. Loading another capture drops the screen, which belongs to the
+  # capture it was measured on.
+  sat_shown <- shiny::reactiveVal(NULL)
 
   shiny::observeEvent(
     found(),
     {
-      sat_map(NULL)
+      sat_shown(NULL)
       # The brush is kept across redraws, so a new capture is the one place it
       # has to go: its coordinates are line and sample indices of the capture it
       # was drawn on, and brush_window() would clamp a stale rectangle into a
@@ -2935,10 +2946,7 @@ server <- function(input, output, session) {
     ignoreNULL = FALSE
   )
 
-  shiny::observeEvent(sat_result(), {
-    res <- sat_result()
-    sat_map(if (inherits(res, "error")) NULL else res[["map"]])
-  })
+  shiny::observeEvent(sat_result(), sat_shown(sat_result()))
 
   # Long axis horizontal, aspect deliberately broken: a 24339 x 2184 strip drawn
   # true to scale is either an unusable ribbon or an endless scroll. Plot units
@@ -2983,7 +2991,7 @@ server <- function(input, output, session) {
     # The clipped pixels, washed over the image they came from. Each block keeps
     # its own box, so the blocks draw independently and no ragged aggregation
     # edge has to line up with its neighbour's.
-    purrr::walk(sat_map(), \(block) {
+    purrr::walk(sat_shown()[["map"]], \(block) {
       frac <- pmin(block[["map"]] / block[["map_cell"]], 1)
       wash <- grDevices::rgb(
         MAP_RGB[[1]],
@@ -3154,7 +3162,8 @@ server <- function(input, output, session) {
   })
 
   output$sat_report <- shiny::renderUI({
-    res <- sat_result()
+    res <- sat_shown()
+    shiny::req(res)
 
     if (inherits(res, "error")) {
       return(shiny::div(
