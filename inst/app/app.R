@@ -1067,6 +1067,111 @@ setup_plan <- function(
   )
 }
 
+# The Ruler page's two rulers. `degree` is the polynomial fitted to mm against
+# pixel: a cubic across, because the lenses distort symmetrically and the pixel
+# size changes over the width; a straight line along, where there is no lens,
+# only the tray moving between frames.
+RULERS <- list(
+  across = list(degree = 3, axis = "col", pixel = "Column"),
+  along = list(degree = 1, axis = "line", pixel = "Line")
+)
+
+# One band with good ruler contrast per camera, the same on every scan (nm). In
+# the green, red print is as dark as black print; at 650 nm it vanishes, and with
+# it every 10 cm number on a tape. No SWIR band shows red print. A capture whose
+# bands all lie below the maximum is VNIR.
+RULER_BAND_NM <- c(VNIR = 550, SWIR = 1300)
+RULER_VNIR_MAX_NM <- 1100
+
+# Residuals below this many pixels are click noise and never flagged; a misread
+# number is tens of pixels off.
+RULER_FLAG_PX <- 1
+
+# Least-squares fit of the printed mm against pixel position. `size` is the
+# number of pixels on that axis; the length is read from the outer edge of the
+# first pixel to the outer edge of the last. NULL until there are enough marks to
+# pin the polynomial down.
+ruler_fit <- function(mm, pixel, size, degree) {
+  n <- length(mm)
+  n_term <- degree + 1
+  if (n < n_term) {
+    return(NULL)
+  }
+
+  # Position scaled so the image edges sit at -1 and 1, which keeps the cubic
+  # well conditioned.
+  half <- size / 2
+  scaled <- (pixel - (size - 1) / 2) / half
+  powers <- \(v) outer(v, 0:degree, `^`)
+
+  q <- qr(powers(scaled))
+  if (q$rank < n_term) {
+    return(NULL)
+  }
+  beta <- qr.coef(q, mm)
+
+  resid_mm <- mm - drop(powers(scaled) %*% beta)
+  # Local pixel size at each mark, in mm: the derivative of the polynomial.
+  slope <- outer(scaled, 0:degree, \(v, p) p * v^pmax(p - 1, 0))
+  resid_px <- resid_mm / (abs(drop(slope %*% beta)) / half)
+
+  edges <- drop(powers(1) - powers(-1))
+  length_mm <- abs(sum(edges * beta))
+
+  # An exact fit leaves nothing to estimate the error from.
+  df <- n - n_term
+  if (df > 0) {
+    variance <- sum(resid_mm^2) / df
+    unscaled <- chol2inv(qr.R(q))
+    length_se <- sqrt(variance * drop(edges %*% unscaled %*% edges))
+    sd_px <- sqrt(sum(resid_px^2) / df)
+  } else {
+    length_se <- NA_real_
+    sd_px <- NA_real_
+  }
+
+  # A misread number stands out from the rest, but only once a few marks beyond
+  # the fitted terms agree with each other.
+  flagged <- if (n < n_term + 2) {
+    rep(FALSE, n)
+  } else {
+    abs(resid_mm) > 3 * stats::median(abs(resid_mm)) &
+      abs(resid_px) > RULER_FLAG_PX
+  }
+
+  list(
+    length_mm = length_mm,
+    length_se = length_se,
+    um_per_px = length_mm * 1000 / size,
+    um_per_px_se = length_se * 1000 / size,
+    resid_px = resid_px,
+    sd_px = sd_px,
+    flagged = flagged,
+    # Share of the axis the marks cover, first to last.
+    span = diff(range(pixel)) / (size - 1)
+  )
+}
+
+# The pixels one axis of the zoomed view shows, as c(from, to) in image units.
+# Kept inside the image; an image narrower than the view is centred in it.
+ruler_window <- function(centre, width, size) {
+  from <- if (width >= size) {
+    (size - width) / 2
+  } else {
+    min(max(centre - width / 2, 0), size - width)
+  }
+  c(from, from + width)
+}
+
+# One raw band as a grey raster image, stretched between its 1st and 99th
+# percentile. Display only.
+ruler_grey <- function(m) {
+  limits <- stats::quantile(m, c(0.01, 0.99), na.rm = TRUE, names = FALSE)
+  v <- (m - limits[[1]]) / max(limits[[2]] - limits[[1]], 1)
+  v[is.na(v)] <- 0
+  grDevices::as.raster(pmin(pmax(v, 0), 1))
+}
+
 # ==========================================================================
 # UI — one scan panel, plus Review
 # ==========================================================================
@@ -1709,6 +1814,115 @@ ui <- bslib::page_navbar(
     )
   ),
 
+  # ---- Ruler: pixel size measured from the rulers in the image -------------
+  # Works on the capture loaded on Scan. Results stay here until "Use on Scan"
+  # hands them over.
+  bslib::nav_panel(
+    title = "Ruler",
+    bslib::card(
+      class = "bslib-card-box-shadow-none",
+      # Same viewport-relative height as the Saturation card, for the same
+      # reason.
+      height = "calc(100vh - 7rem)",
+      bslib::card_header(
+        shiny::div(
+          class = "d-flex gap-4 flex-wrap align-items-center",
+          shiny::div(
+            class = "small",
+            shiny::strong("Measuring: "),
+            shiny::textOutput("rul_source_label", inline = TRUE)
+          ),
+          shiny::div(
+            class = "mb-n3",
+            shiny::radioButtons(
+              "rul_ruler",
+              NULL,
+              choices = c("Across" = "across", "Along" = "along"),
+              inline = TRUE
+            )
+          ),
+          shiny::div(
+            class = "mb-n3 d-flex gap-2",
+            shiny::span(class = "small", "Zoom"),
+            shiny::radioButtons(
+              "rul_zoom",
+              NULL,
+              choices = c("1\u00d7" = "1", "2\u00d7" = "2", "4\u00d7" = "4"),
+              selected = "2",
+              inline = TRUE
+            )
+          )
+        )
+      ),
+      bslib::card_body(
+        shiny::div(
+          class = "d-flex gap-3 h-100",
+          shiny::div(
+            class = "h-100 flex-shrink-0",
+            style = "width: 150px;",
+            shiny::plotOutput(
+              "rul_strip",
+              height = "100%",
+              click = "rul_strip_click"
+            )
+          ),
+          shiny::div(
+            class = "h-100 flex-grow-1",
+            # Without a minimum of zero a flex child refuses to shrink below the
+            # plot it already holds, so narrowing the window would push the
+            # results off the card.
+            style = "min-width: 0; cursor: crosshair;",
+            shiny::plotOutput(
+              "rul_view",
+              height = "100%",
+              click = "rul_view_click"
+            )
+          ),
+          shiny::div(
+            class = "h-100 flex-shrink-0 overflow-auto",
+            style = "width: 330px;",
+            shiny::div(
+              class = "small text-muted mb-3",
+              "Click the strip on the left to move the view. Click a tick in",
+              "the view, type its value in mm (a printed 3 cm is 30) and press",
+              "Enter."
+            ),
+            shiny::div(class = "small mb-1", shiny::textOutput("rul_pending")),
+            shiny::div(
+              class = "d-flex gap-2 align-items-end mb-3",
+              shiny::numericInput(
+                "rul_mm",
+                "Value (mm)",
+                value = NA,
+                width = NUMERIC_FIELD_WIDTH
+              ) |>
+                shiny::tagAppendAttributes(class = "mb-0"),
+              shiny::actionButton(
+                "rul_add",
+                "Add mark",
+                class = "btn-outline-primary"
+              )
+            ),
+            shiny::uiOutput("rul_result")
+          )
+        ),
+        # A long ruler is twenty-odd marks, so each one is click, type, Enter:
+        # the field takes the focus on a click in the view, and Enter adds the
+        # mark. `change` first, because Shiny holds typed digits back for a
+        # moment and the button would otherwise read the field as still blank.
+        shiny::tags$script(shiny::HTML(
+          "$(document).on('click', '#rul_view', () => $('#rul_mm').trigger('focus'));
+           $(document).on('keydown', '#rul_mm', (e) => {
+             if (e.key !== 'Enter') return;
+             e.preventDefault();
+             $('#rul_mm').trigger('change');
+             $('#rul_add').trigger('click');
+           });"
+        ))
+      )
+    )
+  ),
+
   bslib::nav_panel(
     title = "Review",
     bslib::card(
@@ -2047,6 +2261,10 @@ server <- function(input, output, session) {
       NA_real_
     }
 
+    # Measured on the Ruler page, and only for a scan whose positions were never
+    # logged: one typed position is enough to rule it out.
+    ruler_yres <- if (is.null(start) && is.null(stop)) rul_used()[["yres"]]
+
     # Along-track traverse time: how long the stage takes to cover the scan at
     # the set speed. A pre-scan sanity check, and a post-hoc read of duration.
     scan_time_s <- if (!is.na(length_mm) && !is.null(speed) && speed > 0) {
@@ -2064,7 +2282,7 @@ server <- function(input, output, session) {
     yres <- if (!is.na(length_mm) && !is.null(lines) && lines > 0) {
       length_mm * 1000 / lines
     } else {
-      NA_real_
+      ruler_yres %||% NA_real_
     }
 
     # Across-track: the optics. This is the only knob that squares the pixels.
@@ -2077,7 +2295,9 @@ server <- function(input, output, session) {
     list(
       length_mm = length_mm,
       yres = yres,
+      yres_from_ruler = !is.null(ruler_yres),
       xres = xres,
+      xres_from_ruler = fov_from_ruler(),
       aspect_ratio = yres / xres,
       ideal_fov_mm = if (!is.na(yres) && !is.null(samples)) {
         yres * samples / 1000
@@ -2108,10 +2328,18 @@ server <- function(input, output, session) {
     fmt_num(geom()$length_mm, 2, "mm")
   )
   output$out_yres <- shiny::renderText(
-    fmt_num(geom()$yres, 2, "\u00b5m/px")
+    fmt_num(
+      geom()$yres,
+      2,
+      if (geom()$yres_from_ruler) "\u00b5m/px (ruler)" else "\u00b5m/px"
+    )
   )
   output$out_xres <- shiny::renderText(
-    fmt_num(geom()$xres, 2, "\u00b5m/px")
+    fmt_num(
+      geom()$xres,
+      2,
+      if (geom()$xres_from_ruler) "\u00b5m/px (ruler)" else "\u00b5m/px"
+    )
   )
   output$out_ideal_fov <- shiny::renderText(
     fmt_num(geom()$ideal_fov_mm, 3, "mm")
@@ -2765,6 +2993,539 @@ server <- function(input, output, session) {
     shiny::updateTextInput(session, "lens_other", value = "")
     shiny::updateTextInput(session, "manufacturer", value = "Specim")
     cal_pack(NULL)
+  })
+
+  # ---- Ruler -------------------------------------------------------------
+  # Marks clicked on the rulers in the loaded capture, and the pixel size they
+  # give. Reads one raw band, for display only.
+  #
+  # Two coordinate systems, and one place where they meet. The plots are drawn in
+  # image units, where the first pixel runs from 0 to 1; a mark is stored as a
+  # pixel position, where 0 is the centre of the first pixel. CalMarker's
+  # marks.csv files use the same convention, so it must not change.
+  to_pixel <- \(v) round(v - 0.5, 1)
+  to_image <- \(p) p + 0.5
+
+  no_marks <- data.frame(
+    ruler = character(0),
+    mm = numeric(0),
+    col = numeric(0),
+    line = numeric(0)
+  )
+  # Both rulers' marks in one table, so switching rulers keeps them.
+  rul_marks <- shiny::reactiveVal(no_marks)
+  # The clicked position still waiting for its printed number.
+  rul_pending <- shiny::reactiveVal(NULL)
+  # Middle of the zoomed view, in image units. NULL is the top of the scan.
+  rul_centre <- shiny::reactiveVal(NULL)
+
+  # What "Use on Scan" handed over: fov_mm and yres, each NULL if not used.
+  rul_used <- shiny::reactiveVal(list())
+
+  # The FOV goes into the Scan field itself, so it is the ruler's for as long as
+  # nobody has typed over it.
+  fov_from_ruler <- shiny::reactive({
+    fov <- rul_used()[["fov_mm"]]
+    !is.null(fov) && identical(as.numeric(input$fov_mm), fov)
+  })
+
+  # Marks belong to the capture they were clicked on, and so does what they
+  # measured. The FOV field is carried between scans, so a ruler's FOV left in it
+  # would pass for a typed one on the next scan.
+  shiny::observeEvent(
+    found(),
+    {
+      if (fov_from_ruler()) {
+        shiny::updateNumericInput(session, "fov_mm", value = NA)
+      }
+      rul_used(list())
+      rul_marks(no_marks)
+      rul_pending(NULL)
+      rul_centre(NULL)
+      shiny::updateNumericInput(session, "rul_mm", value = NA)
+    },
+    ignoreNULL = FALSE
+  )
+
+  # The band the rulers are read in: path, index and wavelength.
+  rul_band <- shiny::reactive({
+    cap <- found()
+    wl <- spectral()[["wavelengths"]]
+    shiny::req(cap, length(wl) > 0)
+    path <- envi_data(cap[["target"]])
+    shiny::req(path)
+
+    target <- if (max(wl) < RULER_VNIR_MAX_NM) {
+      RULER_BAND_NM[["VNIR"]]
+    } else {
+      RULER_BAND_NM[["SWIR"]]
+    }
+    index <- which.min(abs(wl - target))
+    list(path = path, index = index, nm = wl[[index]])
+  })
+
+  # Reactives are read into a variable before they reach terra: with no scan
+  # loaded they stop quietly, but inside a terra call that turns into an error.
+  rul_source <- shiny::reactive({
+    band <- rul_band()
+    terra::rast(band[["path"]], lyrs = band[["index"]])
+  })
+
+  output$rul_source_label <- shiny::renderText({
+    cap <- found()
+    if (is.null(cap)) {
+      return("no scan loaded")
+    }
+    if (length(spectral()[["wavelengths"]]) == 0) {
+      return("the header lists no wavelengths, so there is no band to show")
+    }
+    if (is.null(envi_data(cap[["target"]]))) {
+      return("no data file beside the header")
+    }
+    sprintf("%s, %.0f nm", basename(cap[["target"]]), rul_band()[["nm"]])
+  })
+
+  # Whole scan, decimated by terra during the read.
+  rul_overview <- shiny::reactive({
+    src <- rul_source()
+    src |>
+      terra::spatSample(size = 4e5, method = "regular", as.raster = TRUE) |>
+      terra::as.matrix(wide = TRUE) |>
+      ruler_grey()
+  })
+
+  # What the zoomed view shows, in image units. Sized from the plot itself, so
+  # one image pixel is always a whole number of screen pixels.
+  rul_box <- shiny::reactive({
+    width <- session$clientData[["output_rul_view_width"]]
+    height <- session$clientData[["output_rul_view_height"]]
+    shiny::req(width > 0, height > 0)
+    zoom <- as.numeric(input$rul_zoom)
+    src <- rul_source()
+    n_col <- terra::ncol(src)
+    centre <- rul_centre() %||% c(n_col / 2, 0)
+
+    list(
+      col = ruler_window(centre[[1]], width / zoom, n_col),
+      line = ruler_window(centre[[2]], height / zoom, terra::nrow(src))
+    )
+  })
+
+  # The view's pixels at full resolution. Whole pixels are read, so the edges can
+  # stick out of the view by part of a pixel; the plot clips them.
+  rul_tile <- shiny::reactive({
+    src <- rul_source()
+    box <- rul_box()
+    col <- c(
+      max(floor(box$col[[1]]), 0),
+      min(ceiling(box$col[[2]]), terra::ncol(src))
+    )
+    line <- c(
+      max(floor(box$line[[1]]), 0),
+      min(ceiling(box$line[[2]]), terra::nrow(src))
+    )
+
+    values <- terra::values(
+      src,
+      row = line[[1]] + 1,
+      nrows = diff(line),
+      col = col[[1]] + 1,
+      ncols = diff(col)
+    )
+    list(
+      col = col,
+      line = line,
+      image = matrix(values, ncol = diff(col), byrow = TRUE) |> ruler_grey()
+    )
+  })
+
+  # An empty plot in image units, first line at the top and no margins, so the
+  # image fills it edge to edge.
+  rul_canvas <- function(col, line) {
+    graphics::par(mar = c(0, 0, 0, 0), bg = SURFACE_GROUND)
+    graphics::plot(
+      NA,
+      xlim = col,
+      ylim = rev(line),
+      xaxs = "i",
+      yaxs = "i",
+      axes = FALSE,
+      ann = FALSE
+    )
+  }
+
+  # Marks of the ruler being worked on, with their row in the full table.
+  rul_shown <- shiny::reactive({
+    marks <- rul_marks()
+    row <- which(marks$ruler == input$rul_ruler)
+    cbind(marks[row, ], row = row)
+  })
+
+  # Both fits, each NULL until it has enough marks.
+  rul_fits <- shiny::reactive({
+    marks <- rul_marks()
+    src <- rul_source()
+    size <- c(col = terra::ncol(src), line = terra::nrow(src))
+    purrr::imap(RULERS, \(ruler, id) {
+      own <- marks[marks$ruler == id, ]
+      ruler_fit(
+        own$mm,
+        own[[ruler$axis]],
+        size[[ruler$axis]],
+        ruler$degree
+      )
+    })
+  })
+
+  rul_flags <- shiny::reactive({
+    rul_fits()[[input$rul_ruler]][["flagged"]] %||%
+      rep(FALSE, nrow(rul_shown()))
+  })
+
+  output$rul_strip <- shiny::renderPlot({
+    src <- rul_source()
+    n_col <- terra::ncol(src)
+    n_line <- terra::nrow(src)
+    rul_canvas(c(0, n_col), c(0, n_line))
+    graphics::rasterImage(rul_overview(), 0, n_line, n_col, 0)
+
+    marks <- rul_shown()
+    graphics::points(
+      to_image(marks$col),
+      to_image(marks$line),
+      pch = 16,
+      col = ifelse(rul_flags(), "red", "green")
+    )
+    box <- rul_box()
+    graphics::rect(
+      box$col[[1]],
+      box$line[[2]],
+      box$col[[2]],
+      box$line[[1]],
+      border = "orange",
+      lwd = 2
+    )
+  })
+
+  output$rul_view <- shiny::renderPlot({
+    box <- rul_box()
+    tile <- rul_tile()
+    rul_canvas(box$col, box$line)
+    graphics::rasterImage(
+      tile$image,
+      tile$col[[1]],
+      tile$line[[2]],
+      tile$col[[2]],
+      tile$line[[1]],
+      interpolate = FALSE
+    )
+
+    # A short bar over each mark, in the direction of the ruler's own ticks.
+    across <- input$rul_ruler == "across"
+    bar <- function(col, line, half, colour) {
+      x <- to_image(col)
+      y <- to_image(line)
+      graphics::segments(
+        x - if (across) 0 else half,
+        y - if (across) half else 0,
+        x + if (across) 0 else half,
+        y + if (across) half else 0,
+        col = colour,
+        lwd = 2
+      )
+    }
+    # Bar length follows the zoom, so it looks the same at every zoom.
+    half <- diff(box$line) / 40
+
+    marks <- rul_shown()
+    if (nrow(marks) > 0) {
+      colour <- ifelse(rul_flags(), "red", "green")
+      bar(marks$col, marks$line, half, colour)
+      # The number beside the bar, on black so it reads over ticks and paper.
+      width <- graphics::strwidth(marks$mm, cex = 1.3, font = 2)
+      x <- to_image(marks$col) + if (across) 0 else 1.5 * half + width / 2
+      y <- to_image(marks$line) - if (across) 2 * half else 0
+      graphics::rect(
+        x - 0.6 * width,
+        y - 0.7 * half,
+        x + 0.6 * width,
+        y + 0.7 * half,
+        col = "black",
+        border = NA
+      )
+      graphics::text(x, y, marks$mm, col = colour, cex = 1.3, font = 2)
+    }
+    pending <- rul_pending()
+    if (!is.null(pending)) {
+      bar(pending[["col"]], pending[["line"]], 1.5 * half, "orange")
+    }
+  })
+
+  shiny::observeEvent(input$rul_strip_click, {
+    click <- input$rul_strip_click
+    rul_centre(c(click$x, click$y))
+  })
+
+  shiny::observeEvent(input$rul_view_click, {
+    click <- input$rul_view_click
+    src <- rul_source()
+    # A narrow image leaves empty ground beside it in the view.
+    shiny::req(
+      click$x >= 0,
+      click$x < terra::ncol(src),
+      click$y >= 0,
+      click$y < terra::nrow(src)
+    )
+    rul_pending(c(col = to_pixel(click$x), line = to_pixel(click$y)))
+  })
+
+  # A half-made mark does not carry over to the other ruler.
+  shiny::observeEvent(input$rul_ruler, rul_pending(NULL), ignoreInit = TRUE)
+
+  output$rul_pending <- shiny::renderText({
+    pending <- rul_pending()
+    if (is.null(pending)) {
+      return("No tick clicked.")
+    }
+    ruler <- RULERS[[input$rul_ruler]]
+    sprintf("%s %.1f clicked.", ruler$pixel, pending[[ruler$axis]])
+  })
+
+  shiny::observeEvent(input$rul_add, {
+    pending <- rul_pending()
+    mm <- nz(input$rul_mm)
+    if (is.null(pending) || is.null(mm)) {
+      shiny::showNotification(
+        if (is.null(pending)) {
+          "Click a tick in the view first."
+        } else {
+          "Type the tick's value in mm."
+        },
+        type = "warning"
+      )
+      return()
+    }
+    if (mm %in% rul_shown()$mm) {
+      shiny::showNotification(
+        paste(mm, "mm is already marked on this ruler."),
+        type = "warning"
+      )
+      return()
+    }
+
+    rul_marks(rbind(
+      rul_marks(),
+      data.frame(
+        ruler = input$rul_ruler,
+        mm = mm,
+        col = pending[["col"]],
+        line = pending[["line"]]
+      )
+    ))
+    rul_pending(NULL)
+    shiny::updateNumericInput(session, "rul_mm", value = NA)
+  })
+
+  shiny::observeEvent(input$rul_remove, {
+    marks <- rul_marks()
+    shiny::req(input$rul_remove %in% seq_len(nrow(marks)))
+    rul_marks(marks[-input$rul_remove, ])
+  })
+
+  # Fills the gaps on Scan and nothing else: a logged value always wins, and
+  # start and stop are never made up.
+  shiny::observeEvent(input$rul_use, {
+    fits <- rul_fits()
+    used <- rul_used()
+    done <- character(0)
+    kept <- character(0)
+
+    if (!is.null(fits$across)) {
+      if (is.null(nz(input$fov_mm)) || fov_from_ruler()) {
+        used$fov_mm <- round(fits$across$length_mm, 2)
+        shiny::updateNumericInput(session, "fov_mm", value = used$fov_mm)
+        done <- c(done, "FOV")
+      } else {
+        kept <- c(kept, "Scan already has an FOV, so that one stays.")
+      }
+    }
+    if (!is.null(fits$along)) {
+      if (
+        is.null(nz(input$target_start_mm)) && is.null(nz(input$target_stop_mm))
+      ) {
+        used$yres <- fits$along$um_per_px
+        done <- c(done, "along-track pixel size")
+      } else {
+        kept <- c(
+          kept,
+          "Scan already has start/stop, so the along-track pixel size comes from those."
+        )
+      }
+    }
+
+    rul_used(used)
+    shiny::showNotification(
+      paste(
+        c(
+          if (length(done) > 0) {
+            paste0("Now on Scan: ", paste(done, collapse = " and "), ".")
+          },
+          kept
+        ),
+        collapse = " "
+      ),
+      type = if (length(kept) > 0) "warning" else "message"
+    )
+  })
+
+  output$rul_result <- shiny::renderUI({
+    shiny::req(rul_source())
+    fits <- rul_fits()
+    marks <- rul_shown()
+    ruler <- RULERS[[input$rul_ruler]]
+
+    # The error estimate needs one mark more than the fit does.
+    with_error <- function(value, error, digits, unit) {
+      number <- \(v) formatC(v, format = "f", digits = digits)
+      if (is.na(error)) {
+        paste(number(value), unit)
+      } else {
+        paste(number(value), "\u00b1", number(error), unit)
+      }
+    }
+
+    line <- function(label, value) {
+      shiny::div(
+        class = "d-flex justify-content-between",
+        shiny::span(class = "text-muted", label),
+        shiny::strong(value)
+      )
+    }
+
+    block <- function(id, title, values) {
+      fit <- fits[[id]]
+      need <- RULERS[[id]]$degree + 1
+      have <- sum(rul_marks()$ruler == id)
+      shiny::div(
+        class = "mb-3",
+        shiny::div(class = "border-bottom mb-1", shiny::strong(title)),
+        if (!is.null(fit)) {
+          shiny::tagList(
+            values(fit),
+            line("Marks cover", sprintf("%.0f%%", 100 * fit$span)),
+            if (!is.na(fit$sd_px)) {
+              line(
+                "Click scatter (aim for under 0.5)",
+                sprintf("%.2f px", fit$sd_px)
+              )
+            }
+          )
+        } else if (have < need) {
+          shiny::div(
+            class = "text-muted",
+            sprintf("%d of at least %d marks.", have, need)
+          )
+        } else {
+          shiny::div(
+            class = "text-muted",
+            "These marks lie too close together to measure anything."
+          )
+        }
+      )
+    }
+
+    both <- !is.null(fits$across) && !is.null(fits$along)
+
+    shiny::div(
+      class = "small",
+      block("across", "Across the scan", \(fit) {
+        shiny::tagList(
+          line("FOV", with_error(fit$length_mm, fit$length_se, 2, "mm")),
+          line(
+            "Pixel size",
+            with_error(fit$um_per_px, fit$um_per_px_se, 2, "\u00b5m")
+          )
+        )
+      }),
+      block("along", "Along the scan", \(fit) {
+        shiny::tagList(
+          line(
+            "Pixel size",
+            with_error(fit$um_per_px, fit$um_per_px_se, 3, "\u00b5m")
+          ),
+          line("Scan length", with_error(fit$length_mm, fit$length_se, 2, "mm"))
+        )
+      }),
+      if (both) {
+        shiny::div(
+          class = "mb-3",
+          line(
+            "Aspect ratio",
+            sprintf("%.3f", fits$along$um_per_px / fits$across$um_per_px)
+          )
+        )
+      },
+      if (!is.null(fits$across) || !is.null(fits$along)) {
+        shiny::actionButton(
+          "rul_use",
+          "Use on Scan",
+          class = "btn-primary btn-sm mb-3"
+        )
+      },
+      shiny::div(
+        class = "text-muted mb-3",
+        if (input$rul_ruler == "across") {
+          "Spread the marks over the whole width."
+        } else {
+          "Mark near both ends of the scan. Any column will do."
+        }
+      ),
+      if (any(rul_flags())) {
+        shiny::div(
+          class = "text-danger mb-2",
+          "Check the marks in red: a wrong click or a misread number."
+        )
+      },
+      if (nrow(marks) > 0) {
+        resid <- fits[[input$rul_ruler]][["resid_px"]]
+        shiny::tags$table(
+          class = "table table-sm align-middle",
+          shiny::tags$thead(shiny::tags$tr(
+            shiny::tags$th("mm"),
+            shiny::tags$th(ruler$pixel),
+            shiny::tags$th("Off by (px)"),
+            shiny::tags$th("")
+          )),
+          shiny::tags$tbody(purrr::map(order(marks$mm), \(i) {
+            # On the cells: Bootstrap colours those itself, over the row.
+            red <- if (rul_flags()[[i]]) "text-danger fw-bold"
+            shiny::tags$tr(
+              shiny::tags$td(class = red, marks$mm[[i]]),
+              shiny::tags$td(
+                class = red,
+                sprintf("%.1f", marks[[ruler$axis]][[i]])
+              ),
+              shiny::tags$td(
+                class = red,
+                if (!is.null(resid)) sprintf("%+.2f", resid[[i]])
+              ),
+              shiny::tags$td(
+                class = "text-end",
+                shiny::tags$button(
+                  class = "btn btn-sm btn-link p-0",
+                  title = "Remove this mark",
+                  onclick = sprintf(
+                    "Shiny.setInputValue('rul_remove', %d, {priority: 'event'});",
+                    marks$row[[i]]
+                  ),
+                  bsicons::bs_icon("x-lg")
+                )
+              )
+            )
+          }))
+        )
+      }
+    )
   })
 
   # ---- Review: read one sidecar back, edit it, write it in place --------

@@ -14,10 +14,12 @@ hsical collects field values from the operator and the capture files and writes 
 sidecar. **It never processes spectral data** — no reflectance, no masking, no
 co-registration, no raster written.
 
-The one exception: the Saturation panel **reads raw DN for diagnostics and display only** —
-screening the loaded capture through `HSItools::hsi_check_saturation()` and mapping where it
-clips. Nothing it reads is written anywhere, and no spectral value (`saturation_ratio`
-included) enters the sidecar.
+Two exceptions read raw DN, and neither puts a spectral value in the sidecar:
+- The Saturation panel **reads raw DN for diagnostics and display only** — screening the
+  loaded capture through `HSItools::hsi_check_saturation()` and mapping where it clips. Nothing
+  it reads is written anywhere (`saturation_ratio` included).
+- The Ruler page **reads raw DN for display only**. What it writes is a length measured by the
+  operator, never a spectral value.
 
 ## The one architectural rule: hsical owns no schema
 
@@ -56,6 +58,10 @@ dimensions *is* the pixel size (`yres = length·1000/nrow`, `xres = fov·1000/nc
 typed value was never the intent. "Test", "confirmation" and "target" scans were never different
 objects, only different things to look at — one Scan panel, no separate cards, no manual
 xres/yres inputs.
+
+Exception: when start/stop or FOV was never logged, the Ruler page may supply `yres` or
+`fov_mm`, measured from a ruler in the image. Logged values always win, and missing start/stop
+stay missing.
 
 ## Code style
 

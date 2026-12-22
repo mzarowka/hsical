@@ -10,9 +10,9 @@ HSIcal **owns no schema of its own**. The sidecar's structure, serialization, an
 validation belong to [HSItools](https://github.com/mzarowka/HSItools); HSIcal is an
 argument collector for `HSItools::hsi_create_metadata()` and a thin wrapper around
 `hsi_write_metadata()` / `hsi_read_metadata()`. It never processes spectral data — no
-reflectance, no masking, no co-registration. The one place it reads raw digital numbers
-is the Saturation panel, for display and screening only; nothing it reads there is written
-anywhere.
+reflectance, no masking, no co-registration. Raw digital numbers are read in two places, the
+Saturation panel (display and screening) and the Ruler panel (display only), and no spectral
+value read there is written anywhere.
 
 ## Installation
 
@@ -99,6 +99,34 @@ The remaining sidecar fields (session, instrument, acquisition, QC) are filled i
 needed, then **Save sidecar** writes one flat YAML file per capture, `<name>.yaml` in the
 scan folder by default. Session-stable fields carry forward between saves; **Clear session**
 resets them.
+
+### Ruler panel
+
+Measures the pixel size from the rulers lying in the image, for the capture loaded on the Scan
+panel. The whole scan is a strip on the left; click it to move the full-resolution view (one
+band: 550 nm VNIR, 1300 nm SWIR). Click a tick, type its value in mm, press Enter. At 550 nm red
+print shows as dark as black print; no SWIR band shows red print, so there use the inch numbers
+to see where on a tape you are (4 in = 101.6 mm).
+
+| Ruler | Fit | Marks needed | Gives |
+|---|---|---|---|
+| Across | cubic, mm against column | 4, spread over the width | FOV and across-track pixel size |
+| Along | straight line, mm against line | 2, near both ends of the scan | along-track pixel size and scan length |
+
+Both lengths run from the outer edge of the first pixel to the outer edge of the last. With one
+mark more than needed an error estimate appears. It covers the clicks only, not the ruler's own
+accuracy or its height: an across ruler has to lie at the height of the core surface. Marks far
+off the fit turn red. Loading another capture clears the marks.
+
+**Use on Scan** hands the results over, and only fills gaps:
+
+- FOV goes into the FOV field if that is blank.
+- The along-track pixel size is used if start and stop are both blank, and is saved as `yres`.
+  Start and stop stay blank.
+
+Values typed on Scan always win, including ones typed later. Scan marks what came from here with
+"(ruler)". After changing marks, press the button again. Loading another capture, or saving,
+clears the ruler's values from Scan.
 
 ### Review panel
 
