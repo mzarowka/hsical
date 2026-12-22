@@ -412,7 +412,7 @@ flag_odd <- function(records) {
     c(
       r,
       list(
-        odd = if (is.null(findings)) {
+        odd = if (nrow(findings) == 0) {
           character(0)
         } else {
           findings$text[findings$i == i]
@@ -726,9 +726,7 @@ ratio_tier <- function(ratio) {
   }
   if (ratio >= 0.95 && ratio <= 1.05) {
     return(list(
-      # Blue, not green: a good reading is the same family as the commit action,
-      # and red-ish is its counterpart. The app spends no colour on green.
-      theme = "primary",
+      theme = "success",
       icon = "check-square",
       label = "\u2713 Square pixels"
     ))
@@ -1087,6 +1085,61 @@ RULER_VNIR_MAX_NM <- 1100
 # number is tens of pixels off.
 RULER_FLAG_PX <- 1
 
+# How far, in %, the ruler may be from the logged geometry before the difference
+# turns amber. Along is the aspect tolerance of the lab's calibration protocol.
+# Across is looser, because height moves the FOV: 1 mm of holder or ruler height
+# is already about 0.5% with OLE18.5. Shown only; it never stops a save.
+RULER_CHECK_PCT <- c(across = 1, along = 0.5)
+
+# marks.csv has one row per clicked mark. CalMarker writes the same columns, so
+# they must not change.
+MARKS_CSV_HEADER <- "scan_id,band_nm,row_or_col,mark_mm,pixel,clicked_by,note"
+
+# Appends marks to a marks.csv, starting the file if there is none. `row_or_col`
+# is where the mark sits on the other axis. One scan can carry both rulers, so
+# `note` says which one a mark is on. A file with other columns, such as one Excel
+# has saved with semicolons, is refused rather than mixed.
+append_marks <- function(path, scan_id, band_nm, clicked_by, marks) {
+  # Excel holds on to a file it has open.
+  opened <- \(x) {
+    tryCatch(
+      suppressWarnings(x),
+      error = \(e) stop("Cannot write ", path, ". Is it open in Excel?")
+    )
+  }
+  is_new <- !file.exists(path) || file.size(path) == 0
+  if (
+    !is_new &&
+      !identical(opened(readLines(path, n = 1, warn = FALSE)), MARKS_CSV_HEADER)
+  ) {
+    stop(path, " does not have the columns of a marks file. Nothing was added.")
+  }
+
+  text <- \(x) {
+    if (grepl("[,\"]", x)) paste0("\"", gsub("\"", "\"\"", x), "\"") else x
+  }
+  across <- marks$ruler == "across"
+  rows <- sprintf(
+    "%s,%.1f,%.0f,%s,%.1f,%s,%s",
+    text(scan_id),
+    band_nm,
+    ifelse(across, marks$line, marks$col),
+    as.character(round(marks$mm, 3)),
+    ifelse(across, marks$col, marks$line),
+    text(clicked_by),
+    marks$ruler
+  )
+
+  con <- opened(file(path, open = "ab"))
+  on.exit(close(con))
+  writeLines(
+    enc2utf8(c(if (is_new) MARKS_CSV_HEADER, rows)),
+    con,
+    sep = "\r\n",
+    useBytes = TRUE
+  )
+}
+
 # Least-squares fit of the printed mm against pixel position. `size` is the
 # number of pixels on that axis; the length is read from the outer edge of the
 # first pixel to the outer edge of the last. NULL until there are enough marks to
@@ -1180,11 +1233,9 @@ ui <- bslib::page_navbar(
   # Named so the Inventory's Load button can hand the operator over to the Scan
   # panel it just filled in.
   id = "main_nav",
-  # The chrome band, in the palette's own plum rather than the hue-rotated one:
-  # a large surface wants less saturation than a small accent, and this keeps
-  # the app's two loud colours — blue for commit, red for destroy — spent on
-  # things the operator acts on rather than on the frame around them.
-  navbar_options = bslib::navbar_options(bg = "#685D79"),
+  # A dark slate for the frame: the colours are kept for what the operator acts
+  # on or has to notice.
+  navbar_options = bslib::navbar_options(bg = "#2E3A4D"),
 
   # Displayed as HSIcal to sit with HSItools; the package itself stays `hsical`.
   # The HSItools hex, left of the name, sized to the brand text. Served from
@@ -1206,17 +1257,15 @@ ui <- bslib::page_navbar(
   # the shadow would leave the cards with no edge at all.
   theme = bslib::bs_theme(
     version = 5,
-    # One rule for the accents: the slate anchor, hue-rotated at its own
-    # saturation and lightness (H?, S26, L38). Every one of them clears WCAG AA
-    # with white text — 6.8:1 blue, 7.4:1 red, 5.6:1 amber — where the source
-    # palette's brighter rose and orange managed 3.1:1 and 2.4:1 and could not
-    # carry a button. Colour is spent on two axes and no others: blue for a
-    # committing action or a reading that is fine, red for a destructive action
-    # or a reading that is not, amber for the middle. Nothing is green — a good
-    # aspect ratio belongs to the same family as the Save button.
-    primary = "#475C7A",
-    danger = "#7A474E",
-    warning = "#7A6547",
+    # Blue is the app's accent: buttons and derived numbers. Readings with a
+    # verdict are green, amber or red, and red is also the destructive button.
+    # Every one clears WCAG AA with white text (4.9:1 or more). The green leans
+    # to blue and the red is darker than the amber, so that the three stay apart
+    # for red-green colour blindness; an icon or a word always goes with them.
+    primary = "#1F5FA8",
+    success = "#157A5B",
+    warning = "#9A6700",
+    danger = "#9B1C2E",
     # Square everything: `border-radius` covers the form controls, `card-border-
     # radius` is needed on top of it because bslib rounds cards to 8px of its own
     # accord. The card border replaces the shadow as the thing that separates one
@@ -1245,15 +1294,12 @@ ui <- bslib::page_navbar(
     # is a correction the operator has to act on before the next scan.
     bslib::bs_add_rules(
       c(
-        # Verdict backgrounds, set by hand. Bootstrap mixes them from the theme
-        # colours, and because those are deliberately muted the three came out
-        # within ten points a channel of each other — clean, some and a lot all
-        # sat on the same grey. These keep the hue the accents carry. The cost is
-        # that they no longer follow `primary`/`warning`/`danger` automatically:
-        # change an accent and these three need changing with it.
-        ".alert-primary { --bs-alert-bg: #E1E9F4; }
-       .alert-warning { --bs-alert-bg: #F4ECE1; }
-       .alert-danger  { --bs-alert-bg: #F4E1E4; }",
+        # Verdict backgrounds, set by hand: the ones Bootstrap mixes come out too
+        # close to each other. They do not follow the theme colours, so change
+        # them together.
+        ".alert-success { --bs-alert-bg: #E0F2EB; }
+       .alert-warning { --bs-alert-bg: #FCF0D8; }
+       .alert-danger  { --bs-alert-bg: #FBE3E6; }",
         # The tabs are the app's top-level navigation and rendered at the same
         # 14px as the field labels beneath them. Set here rather than through
         # `nav-link-font-size` / `nav-link-font-weight`, which bslib overrides
@@ -1903,7 +1949,29 @@ ui <- bslib::page_navbar(
                 class = "btn-outline-primary"
               )
             ),
-            shiny::uiOutput("rul_result")
+            shiny::uiOutput("rul_result"),
+            shiny::div(
+              class = "border-bottom small mb-2",
+              shiny::strong("Keep the marks")
+            ),
+            shiny::div(
+              class = "d-flex gap-2 align-items-end mb-1",
+              shiny::textInput(
+                "rul_clicked_by",
+                "Clicked by",
+                width = NUMERIC_FIELD_WIDTH
+              ) |>
+                shiny::tagAppendAttributes(class = "mb-0"),
+              shiny::actionButton(
+                "rul_save",
+                "Add to marks.csv",
+                class = "btn-outline-primary text-nowrap px-3"
+              )
+            ),
+            shiny::div(
+              class = "small text-muted text-break",
+              shiny::textOutput("rul_csv")
+            )
           )
         ),
         # A long ruler is twenty-odd marks, so each one is click, type, Enter:
@@ -2667,13 +2735,8 @@ server <- function(input, output, session) {
           " not found"
         )
       } else {
-        # Blue, not green: a reference that is present is a reading that is
-        # fine, and those share a family with the Save button. Bootstrap's
-        # `success` was the one green left in an app that spends colour on two
-        # axes only, and the Inventory's own present/absent marks already use
-        # this pair.
         shiny::div(
-          class = "text-primary",
+          class = "text-success",
           bsicons::bs_icon("check-lg"),
           " ",
           shiny::span(class = "text-body", basename(path))
@@ -2698,7 +2761,7 @@ server <- function(input, output, session) {
 
       if (n == 0) {
         return(shiny::div(
-          class = "text-primary mt-1",
+          class = "text-success mt-1",
           bsicons::bs_icon("check-lg"),
           " no dropped frames",
           if (!is.na(recorded)) {
@@ -3010,7 +3073,9 @@ server <- function(input, output, session) {
     ruler = character(0),
     mm = numeric(0),
     col = numeric(0),
-    line = numeric(0)
+    line = numeric(0),
+    # Already in marks.csv.
+    saved = logical(0)
   )
   # Both rulers' marks in one table, so switching rulers keeps them.
   rul_marks <- shiny::reactiveVal(no_marks)
@@ -3319,7 +3384,8 @@ server <- function(input, output, session) {
         ruler = input$rul_ruler,
         mm = mm,
         col = pending[["col"]],
-        line = pending[["line"]]
+        line = pending[["line"]],
+        saved = FALSE
       )
     ))
     rul_pending(NULL)
@@ -3330,6 +3396,65 @@ server <- function(input, output, session) {
     marks <- rul_marks()
     shiny::req(input$rul_remove %in% seq_len(nrow(marks)))
     rul_marks(marks[-input$rul_remove, ])
+    if (marks$saved[[input$rul_remove]]) {
+      shiny::showNotification(
+        "This mark is already in marks.csv. Delete its row there too.",
+        type = "warning"
+      )
+    }
+  })
+
+  # Beside the capture folders, so one session's captures share one file.
+  rul_csv <- shiny::reactive({
+    cap <- found()
+    if (!is.null(cap)) {
+      file.path(dirname(cap[["scan_root"]]), "marks.csv")
+    }
+  })
+  output$rul_csv <- shiny::renderText(rul_csv())
+
+  shiny::observeEvent(input$rul_save, {
+    marks <- rul_marks()
+    by <- nz(input$rul_clicked_by)
+    fresh <- marks[!marks$saved, ]
+    problem <- if (nrow(marks) == 0) {
+      "There are no marks to add."
+    } else if (nrow(fresh) == 0) {
+      "These marks are already in marks.csv."
+    } else if (is.null(by)) {
+      "Fill in Clicked by first."
+    }
+    if (!is.null(problem)) {
+      shiny::showNotification(problem, type = "warning")
+      return()
+    }
+
+    path <- rul_csv()
+    scan_id <- tools::file_path_sans_ext(basename(found()[["target"]]))
+    band <- rul_band()
+    res <- tryCatch(
+      append_marks(path, scan_id, band[["nm"]], by, fresh),
+      error = \(e) e
+    )
+    if (inherits(res, "error")) {
+      shiny::showNotification(
+        conditionMessage(res),
+        type = "error",
+        duration = NULL
+      )
+      return()
+    }
+    marks$saved <- TRUE
+    rul_marks(marks)
+    shiny::showNotification(
+      sprintf(
+        "Added %d %s to %s",
+        nrow(fresh),
+        if (nrow(fresh) == 1) "mark" else "marks",
+        path
+      ),
+      type = "message"
+    )
   })
 
   # Fills the gaps on Scan and nothing else: a logged value always wins, and
@@ -3402,6 +3527,29 @@ server <- function(input, output, session) {
       )
     }
 
+    # The measured value against the one logged on Scan, when there is one. A
+    # value that came from the ruler itself has nothing to be compared with.
+    check <- function(id, measured, logged, digits, unit) {
+      if (is.null(logged)) {
+        return(NULL)
+      }
+      off <- round(100 * (measured / logged - 1), 2)
+      shiny::tagList(
+        line("Logged on Scan", with_error(logged, NA, digits, unit)),
+        line(
+          "Ruler against logged",
+          shiny::span(
+            class = if (abs(off) > RULER_CHECK_PCT[[id]]) "text-warning",
+            sprintf("%+.2f%%", off)
+          )
+        )
+      )
+    }
+    g <- geom()
+    logged_fov <- if (!g$xres_from_ruler) nz(input$fov_mm)
+    logged_yres <- if (!g$yres_from_ruler) nz(g$yres)
+    dropped <- nz(input$dropped_frames) %||% 0
+
     block <- function(id, title, values) {
       fit <- fits[[id]]
       need <- RULERS[[id]]$degree + 1
@@ -3444,7 +3592,8 @@ server <- function(input, output, session) {
           line(
             "Pixel size",
             with_error(fit$um_per_px, fit$um_per_px_se, 2, "\u00b5m")
-          )
+          ),
+          check("across", fit$length_mm, logged_fov, 2, "mm")
         )
       }),
       block("along", "Along the scan", \(fit) {
@@ -3453,7 +3602,15 @@ server <- function(input, output, session) {
             "Pixel size",
             with_error(fit$um_per_px, fit$um_per_px_se, 3, "\u00b5m")
           ),
-          line("Scan length", with_error(fit$length_mm, fit$length_se, 2, "mm"))
+          line(
+            "Scan length",
+            with_error(fit$length_mm, fit$length_se, 2, "mm")
+          ),
+          check("along", fit$um_per_px, logged_yres, 3, "\u00b5m"),
+          # Dropped frames make the two disagree without either being wrong.
+          if (!is.null(logged_yres) && dropped > 0) {
+            line("Dropped frames", fmt_count(dropped))
+          }
         )
       }),
       if (both) {
@@ -3937,7 +4094,7 @@ server <- function(input, output, session) {
 
     # Any clipping at all is worth seeing; the tiers only say how loudly.
     theme <- if (res[["saturated"]] == 0) {
-      "primary"
+      "success"
     } else if (share < 0.1) {
       "warning"
     } else {
@@ -4073,11 +4230,9 @@ server <- function(input, output, session) {
       ))
     }
 
-    # Present is the blue of a reading that is fine, absent the red of one that
-    # is not — the app's two status colours, spent here exactly as elsewhere.
     mark <- function(present, label) {
       shiny::span(
-        class = paste("me-2", if (present) "text-primary" else "text-danger"),
+        class = paste("me-2", if (present) "text-success" else "text-danger"),
         bsicons::bs_icon(if (present) "check-lg" else "x-lg"),
         " ",
         label
@@ -4190,7 +4345,7 @@ server <- function(input, output, session) {
             )
           } else {
             shiny::span(
-              class = "text-primary",
+              class = "text-success",
               bsicons::bs_icon("check-lg"),
               " ",
               basename(r[["sidecar"]])

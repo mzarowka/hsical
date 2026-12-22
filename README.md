@@ -128,6 +128,16 @@ Values typed on Scan always win, including ones typed later. Scan marks what cam
 "(ruler)". After changing marks, press the button again. Loading another capture, or saving,
 clears the ruler's values from Scan.
 
+When start/stop or FOV was typed on Scan, the panel also shows that logged value and how far the
+ruler is from it, in %. More than 0.5% along or 1% across turns amber; across is looser because
+the height of the ruler and the holder moves the FOV. This is only a check: it changes nothing
+and never stops a save. A capture that dropped frames shows their number, because drops make the two
+disagree.
+
+**Add to marks.csv** keeps the marks: scan, band, position, value and who clicked, one row each,
+in a `marks.csv` beside the capture folders. Marks already added are not added twice. The `note`
+column says `across` or `along`, and `row_or_col` is the mark's own position on the other axis.
+
 ### Review panel
 
 Load a `.yaml` sidecar back, edit any field in place, and save. Spectral axes and the
