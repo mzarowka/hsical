@@ -2061,7 +2061,7 @@ ui <- bslib::page_navbar(
           class = "small text-muted mb-2 flex-shrink-0",
           "Raw digital numbers, no references. Drag on the preview to screen a",
           "region of interest and keep the tape and tray out of the count;",
-          "release outside the image to screen the full frame. The preview is",
+          "click it to screen the full frame. The preview is",
           "decimated and its aspect ratio is deliberately broken — axes are",
           "line and sample indices. After a screen, overexposed pixels are",
           "washed over the preview in red, darker where more of the area clips:",
