@@ -50,12 +50,18 @@ It answers:
 - **where to set the holder**, to the whole mm the ruler can be read to;
 - **the FOV to type into Lumo**: the one that rounded holder really gives, not the one
   asked for;
-- **the frame rate**: the highest the exposure allows, rounded down to a multiple of 5 Hz.
-  It is capped where the camera starts dropping frames (VNIR 30 Hz). A typed rate is checked
-  against the allowed window instead;
+- **the frame rate**: the highest the exposure allows, rounded down to a multiple of 5 Hz,
+  or to a whole number when no multiple of 5 keeps the pixels square. It is capped where the
+  camera starts dropping frames (VNIR 30 Hz). A typed rate is checked against the allowed window instead;
 - the pixel size, the frame-rate window, the longest exposure at that rate, and the longest
   exposure that still gives square pixels at the tray's slowest speed;
-- the tray speed and the scan time.
+- the tray speed and the scan time;
+- **where the sample goes**: a picture of the sample tray with the FOV shaded around its 90 mm
+  centre mark, and the width that fits. The outer 6 mm on each side is shaded lighter because the
+  camera can sit a few mm off the tray's middle. Guidance only: it never warns.
+
+"How to read the heights" opens three labelled photos showing where the holder and table
+scales start and which edge to read.
 
 Warnings mark a holder or table outside its range, an exposure below the camera minimum, a
 frame rate outside the window, an FOV outside the calibrated range, and a provisional

@@ -597,6 +597,15 @@ fmt_count <- function(n) {
 # evidence (clock_gap()). Clean archive captures scatter within ±0.8 s.
 CLOCK_TOLERANCE_S <- 1
 
+# The sample tray's own scale, across the scan. Its middle is fixed by the rig
+# whatever the lens or table height; where the camera looks is not. On the
+# VNIR calibration scans the middle pixel column read 93 to 95.4 mm, so the
+# margin covers the camera being off centre by up to 6 mm either way. SWIR has
+# not been measured.
+TRAY_WIDTH_MM <- 180
+TRAY_CENTRE_MM <- 90
+TRAY_MARGIN_MM <- 6
+
 # The cold reminders, shown on the Scan panel while no capture is loaded.
 #
 # Reminders, deliberately, and not a checklist: nothing here is ticked, counted
@@ -622,6 +631,11 @@ COLD_REMINDERS <- list(
       # BITS service was active (2026-09-19, event 7040 inside the drop window).
       # Active hours do not help — they stop restarts, not downloads.
       "Pause Windows Update on the scan PC. Background update downloads starve the recorder and drop frames; active hours alone do not stop them.",
+      sprintf(
+        "Centre the sample on the %g mm mark, the middle of the sample tray. The camera's middle can be a few mm off, so leave about %g mm spare on each side.",
+        TRAY_CENTRE_MM,
+        TRAY_MARGIN_MM
+      ),
       "Place the label in the frame.",
       "Set the zoom, then note the camera and stage positions — recorded once for the whole session.",
       "Walk the motor by hand to the start and the end of the target. Those two positions are the scan.",
@@ -996,6 +1010,13 @@ setup_plan <- function(
   fps_auto <- is.null(fps)
   if (fps_auto) {
     fps <- if (fps_hi >= 5) floor(fps_hi / 5) * 5 else floor(fps_hi * 10) / 10
+    # A narrow FOV can leave no multiple of 5 inside the window, only a finer step.
+    if (fps < fps_lo && fps_lo <= fps_hi) {
+      fps <- floor(fps_hi)
+      if (fps < fps_lo) {
+        fps <- floor(fps_hi * 10) / 10
+      }
+    }
   }
 
   if (!is.na(lens$exposure_min_ms) && exposure_ms < lens$exposure_min_ms) {
@@ -1062,6 +1083,171 @@ setup_plan <- function(
     speed_mm_s = speed_mm_s,
     time_s = length_mm / speed_mm_s,
     warnings = warnings
+  )
+}
+
+# How the two heights are read, shown on request from the Setup tab. The pictures
+# are in inst/app/www, so the native app can take the same files.
+HEIGHT_PICTURES <- list(
+  list(
+    file = "height-holder-zero.jpg",
+    title = "Camera holder: zero",
+    text = "The scale starts at the top edge of the metal strip at the bottom of the rail."
+  ),
+  list(
+    file = "height-holder-reading.jpg",
+    title = "Camera holder: reading",
+    text = "Read the bottom edge of the holder. Here it is at 200 mm."
+  ),
+  list(
+    file = "height-table-reading.jpg",
+    title = "Table: reading",
+    text = "Measure from the bottom of the grey block to the top of the table. Here it is at 76 mm."
+  )
+)
+
+heights_dialog <- function() {
+  shiny::modalDialog(
+    title = "How to read the heights",
+    size = "xl",
+    easyClose = TRUE,
+    footer = shiny::modalButton("Close"),
+    shiny::div(
+      class = "row g-3",
+      purrr::map(HEIGHT_PICTURES, \(p) {
+        shiny::div(
+          class = "col-12 col-md-4",
+          shiny::img(src = p$file, alt = p$text, class = "img-fluid rounded"),
+          shiny::div(class = "fw-semibold mt-2", p$title),
+          shiny::div(class = "small text-muted", p$text)
+        )
+      })
+    )
+  )
+}
+
+# What of the tray an FOV takes in, in tray mm: `sure` is in view wherever the
+# camera sits within the margin, `maybe` is the most it could see. Guidance
+# only. NULL when the FOV is no wider than the two margins.
+tray_view <- function(fov_mm) {
+  if (fov_mm <= 2 * TRAY_MARGIN_MM) {
+    return(NULL)
+  }
+  half <- fov_mm / 2
+  sure <- TRAY_CENTRE_MM + c(-1, 1) * (half - TRAY_MARGIN_MM)
+  maybe <- TRAY_CENTRE_MM + c(-1, 1) * (half + TRAY_MARGIN_MM)
+
+  text <- if (sure[[1]] <= 0 && sure[[2]] >= TRAY_WIDTH_MM) {
+    "The whole tray is in view."
+  } else {
+    # Rounded inwards, so the text never promises more than the picture.
+    from <- ceiling(sure[[1]])
+    to <- floor(sure[[2]])
+    sprintf(
+      "Centre the sample on %g mm. Up to %g mm wide fits: %g to %g mm.",
+      TRAY_CENTRE_MM,
+      to - from,
+      from,
+      to
+    )
+  }
+  list(sure = sure, maybe = maybe, text = text)
+}
+
+# tray_view() drawn: the tray from above, its scale, and the FOV shaded over it.
+tray_picture <- function(view) {
+  # 1 mm is 3 units; the bands stop a little past the tray, where an FOV wider
+  # than the tray would otherwise run off the drawing.
+  overhang <- 8
+  x <- \(mm) (mm + overhang) * 3
+  tags <- shiny::tags
+
+  band <- \(range, opacity) {
+    range <- pmin(pmax(range, -overhang), TRAY_WIDTH_MM + overhang)
+    tags$rect(
+      x = x(range[[1]]),
+      y = 22,
+      width = diff(range) * 3,
+      height = 58,
+      fill = "var(--bs-primary)",
+      `fill-opacity` = opacity
+    )
+  }
+  tick <- \(mm) {
+    tags$line(
+      x1 = x(mm),
+      x2 = x(mm),
+      y1 = 80,
+      y2 = if (mm %% 10 == 0) 72 else 76,
+      stroke = "#6c757d"
+    )
+  }
+  label <- \(mm) {
+    tags$text(
+      x = x(mm),
+      y = 95,
+      `text-anchor` = "middle",
+      `font-size` = 14,
+      fill = "#6c757d",
+      mm
+    )
+  }
+  key <- \(opacity, text) {
+    shiny::span(
+      class = "me-3",
+      shiny::span(
+        class = "d-inline-block me-1 bg-primary",
+        style = sprintf("width: 14px; height: 10px; opacity: %g;", opacity)
+      ),
+      text
+    )
+  }
+
+  shiny::div(
+    class = "border-top pt-2 mt-2",
+    shiny::div(class = "small text-muted", "Sample tray from above (mm)"),
+    tags$svg(
+      viewBox = sprintf("0 0 %g 100", (TRAY_WIDTH_MM + 2 * overhang) * 3),
+      style = "display: block; width: 100%; max-width: 680px;",
+      role = "img",
+      `aria-label` = view$text,
+      tags$rect(
+        x = x(0),
+        y = 28,
+        width = TRAY_WIDTH_MM * 3,
+        height = 52,
+        fill = SURFACE_GROUND,
+        stroke = "#adb5bd"
+      ),
+      band(view$maybe, 0.18),
+      band(view$sure, 0.28),
+      purrr::map(seq(0, TRAY_WIDTH_MM, by = 5), tick),
+      purrr::map(seq(0, TRAY_WIDTH_MM, by = 20), label),
+      tags$line(
+        x1 = x(TRAY_CENTRE_MM),
+        x2 = x(TRAY_CENTRE_MM),
+        y1 = 16,
+        y2 = 80,
+        stroke = "#212529",
+        `stroke-width` = 1.5
+      ),
+      tags$text(
+        x = x(TRAY_CENTRE_MM),
+        y = 13,
+        `text-anchor` = "middle",
+        `font-size` = 15,
+        `font-weight` = 600,
+        fill = "#212529",
+        TRAY_CENTRE_MM
+      )
+    ),
+    # Where the two bands overlap their opacities add up.
+    shiny::div(
+      class = "small text-muted my-1",
+      key(0.41, "In view"),
+      key(0.18, "May be cut off")
+    ),
+    shiny::div(view$text)
   )
 }
 
@@ -1385,7 +1571,7 @@ ui <- bslib::page_navbar(
               "setup_table_mm",
               tip(
                 "Table (mm)",
-                "The table ruler reading, with the table moved to the sample's height."
+                "The top of the table, measured from the bottom of the grey block, with the table moved to the sample's height."
               ),
               value = NA,
               width = LABELLED_FIELD_WIDTH
@@ -1404,16 +1590,26 @@ ui <- bslib::page_navbar(
               "setup_fps_hz",
               tip(
                 "Frame rate (Hz)",
-                "Blank for the highest allowed, rounded down to a multiple of 5."
+                "Blank for the highest allowed, rounded down to a multiple of 5 where one fits."
               ),
               value = NA,
               min = 0,
               width = LABELLED_FIELD_WIDTH
             )
           ),
+          shiny::div(
+            shiny::actionLink(
+              "setup_heights",
+              "How to read the heights",
+              icon = bsicons::bs_icon("rulers")
+            )
+          ),
           shiny::radioButtons(
             "setup_aim",
-            tip("Aim by", "Give one of the three; the other two follow."),
+            tip(
+              "Aim by",
+              "Give one of the three; the other two follow. The holder is read at its bottom edge."
+            ),
             choices = c(
               "FOV" = "fov",
               "Pixel size" = "pixel",
@@ -2454,6 +2650,11 @@ server <- function(input, output, session) {
     ignoreInit = TRUE
   )
 
+  shiny::observeEvent(
+    input$setup_heights,
+    shiny::showModal(heights_dialog())
+  )
+
   setup <- shiny::reactive({
     i <- nz(input$setup_lens)
     if (is.null(i) || is.null(LENSES)) {
@@ -2542,7 +2743,9 @@ server <- function(input, output, session) {
       ),
       line("Tray speed", fmt_num(p$speed_mm_s, 2, "mm/s")),
       line("Scan time", fmt_time(p$time_s)),
-      alerts
+      alerts,
+      # Last, so a warning stays next to the numbers it is about.
+      if (!is.null(tray <- tray_view(p$fov_mm))) tray_picture(tray)
     )
   })
 
